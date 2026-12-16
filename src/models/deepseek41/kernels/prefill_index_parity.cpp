@@ -44,13 +44,14 @@ std::vector<float> make_table() {
 
 // The cache format the tests run on (both, in turn).
 CacheFormat g_fmt = CacheFormat::Fp8;
-bool packed() { return g_fmt == CacheFormat::Fp8; }
+bool packed() { return g_fmt == CacheFormat::Fp8; }   // the latent rows' format
+bool idx_packed() { return idx_format(g_fmt) == CacheFormat::Fp8; }   // the index keys' format
 
 // The values of a buffer of cache rows of d values: packed as `k`, or fp16.
-std::vector<float> unpacked(const std::vector<uint8_t>& b, int d, int rb, Round k) {
+std::vector<float> unpacked(const std::vector<uint8_t>& b, int d, int rb, Round k, bool pack) {
     std::vector<float> f;
     for (size_t r = 0; r + (size_t) rb <= b.size(); r += (size_t) rb) {
-        if (packed()) {
+        if (pack) {
             const auto x = ref_unpack(&b[r], d, k);
             f.insert(f.end(), x.begin(), x.end());
         } else {
@@ -64,9 +65,9 @@ std::vector<float> unpacked(const std::vector<uint8_t>& b, int d, int rb, Round 
     return f;
 }
 
-// n index-key rows of random values in the cache format.
+// n index-key rows of random values in the keys' format.
 std::vector<uint8_t> key_rows(int n, uint32_t seed) {
-    if (packed()) return packed_rows(n, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, seed);
+    if (idx_packed()) return packed_rows(n, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, seed);
     const auto f = randn((size_t) n * kIdxDim, seed, 1.f);
     std::vector<uint8_t> b(f.size() * 2);
     for (size_t i = 0; i < f.size(); ++i) { const __half h = __float2half(f[i]); std::memcpy(&b[2 * i], &h, 2); }
@@ -141,7 +142,7 @@ void test_compress(Verdict& v) {
         struct St {
             Dev<float> skv, ssc;
             Dev<uint8_t> ckv, cik;
-            St(int r, int c) : skv(r * kLatent), ssc(r * kLatent), ckv((size_t) c * comp_row_bytes(g_fmt)), cik((size_t) c * idx_row_bytes(g_fmt)) {
+            St(int r, int c) : skv(r * kLatent), ssc(r * kLatent), ckv((size_t) c * comp_row_bytes(g_fmt)), cik((size_t) c * idx_row_bytes(idx_format(g_fmt))) {
                 skv.up(randn(r * kLatent, 70, 1.f));
                 ssc.up(randn(r * kLatent, 71, 1.f));
                 ckv.up(std::vector<uint8_t>(ckv.n, 0));
@@ -161,9 +162,11 @@ void test_compress(Verdict& v) {
         compress_batch(cb, dx.p, dpos.p, split, wsb.p, nullptr);
         compress_batch(cb, dx.p + (size_t) split * D, dpos.p + split, N - split, wsb.p, nullptr);
         check(cudaDeviceSynchronize(), "compress");
-        const int crb = comp_row_bytes(g_fmt), irb = idx_row_bytes(g_fmt);
-        const Err e1 = compare(unpacked(b.ckv.down(), kLatent, crb, Round::Fp4E4m3), unpacked(a.ckv.down(), kLatent, crb, Round::Fp4E4m3), 1e-2);
-        const Err e2 = compare(unpacked(b.cik.down(), kIdxDim, irb, Round::Fp4Pow2), unpacked(a.cik.down(), kIdxDim, irb, Round::Fp4Pow2), 1e-2);
+        const int crb = comp_row_bytes(g_fmt), irb = idx_row_bytes(idx_format(g_fmt));
+        const Err e1 = compare(unpacked(b.ckv.down(), kLatent, crb, Round::Fp4E4m3, packed()),
+                               unpacked(a.ckv.down(), kLatent, crb, Round::Fp4E4m3, packed()), 1e-2);
+        const Err e2 = compare(unpacked(b.cik.down(), kIdxDim, irb, Round::Fp4Pow2, idx_packed()),
+                               unpacked(a.cik.down(), kIdxDim, irb, Round::Fp4Pow2, idx_packed()), 1e-2);
         const Err e3 = compare(b.skv.down(), a.skv.down()), e4 = compare(b.ssc.down(), a.ssc.down());
         std::printf("[%s] compress_batch ratio=%d: comp_kv rms_rel %.2e, comp_ik %.2e, state %.2e / %.2e\n", packed() ? "fp8" : "fp16", ratio, e1.rms_rel,
                     e2.rms_rel, e3.rms_rel, e4.rms_rel);
@@ -226,10 +229,10 @@ void test_indexer(Verdict& v) {
         std::printf("indexer_select_batch mode=%d: %zu of %zu selected ids differ\n", (int) mode, diff, total);
         v.expect(diff * 200 <= total, "indexer_select_batch ids vs decode-width indexer");
         if (mode == IndexMode::Level2) continue;   // its scores carry the candidate mask, so only the ids are compared
-        // The scores themselves: the batch path (the tensor cores in the fp8 format, idx_score_tc_kernel) against
+        // The scores themselves: the batch path (the tensor cores when the keys are packed, idx_score_tc_kernel) against
         // one-token calls of the decode path (idx_score_kernel), and both against the double-precision scores. Both
         // workspaces carry [T][32*128] iq, [T][32] iw, then [T][n_comp] scores.
-        const auto kv = unpacked(dik.down(), kIdxDim, idx_row_bytes(g_fmt), Round::Fp4Pow2);
+        const auto kv = unpacked(dik.down(), kIdxDim, idx_row_bytes(idx_format(g_fmt)), Round::Fp4Pow2, idx_packed());
         const size_t b_head = (size_t) kIdxHeads * kIdxDim + kIdxHeads;
         const std::vector<float> bf = [] (const std::vector<char>& b) {
             std::vector<float> f(b.size() / sizeof(float));
@@ -278,7 +281,7 @@ void test_indexer(Verdict& v) {
         v.expect(eb.rms_rel < 1e-6 && ed.rms_rel < 1e-6, "indexer scores vs the double reference");
         // the two paths' queries come from different GEMM shapes, so their last bits differ in either format; what is
         // asserted is that the tensor-core scores are not further from the reference than the kernel they replace
-        if (packed())
+        if (idx_packed())
             v.expect(eb.rms_rel <= 2 * ed.rms_rel, "the tensor-core scores are no further from the reference than idx_score_kernel's");
         else
             v.expect(ebd.max_abs <= 2 * ed.max_abs, "the fp16 path's batch scores against the one-token calls");
@@ -296,7 +299,7 @@ void bench() {
     bench_line("gemm_bf16 5120->512 T=1024",
                bench_stream_us([&](void* s) { gemm_bf16(wkv.p, x.p, T, D, kLatent, y.p, s); }, 50),
                (double) T * D * 4 + 512.0 * D * 2);
-    Dev<uint8_t> dik(packed_rows(n_comp, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 56));
+    Dev<uint8_t> dik(key_rows(n_comp, 56));
     Dev<uint16_t> wp(rand_bf16((size_t) kIdxHeads * D, 55, 0.03f));
     std::vector<int32_t> pos(T);
     for (int i = 0; i < T; ++i) pos[i] = 2 * n_comp - T + i;
@@ -306,9 +309,10 @@ void bench() {
     IndexerArgs a;
     a.mode = IndexMode::Level1; a.ratio = 2; a.n_comp = n_comp; a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p;
     a.comp_ik = dik.p; a.cand_ids = cand.p; a.cand_n = cn.p; a.out_ids = ids.p; a.out_n = nn.p;
+    a.format = g_fmt;
     bench_line("indexer_select_batch Level1 T=1024",
                bench_stream_us([&](void* s) { indexer_select_batch(a, qr.p, x.p, dpos.p, T, ws.p, s); }, 10),
-               (double) n_comp * kIdxRowBytes);
+               (double) n_comp * idx_row_bytes(idx_format(g_fmt)));
 }
 
 }  // namespace

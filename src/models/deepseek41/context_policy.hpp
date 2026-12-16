@@ -22,9 +22,15 @@ inline bool cache_format(const std::string& name, CacheFormat& f) {
 }
 /// One compressed latent's and one index key's bytes.
 inline uint64_t latent_row_bytes(CacheFormat f) { return (uint64_t) comp_row_bytes(f); }
-inline uint64_t index_row_bytes(CacheFormat f) { return (uint64_t) idx_row_bytes(f); }
-/// The format tag of saved caches: 1 the packed rows, 0 fp16 rows.
-inline int cell_format(CacheFormat f) { return f == CacheFormat::Fp8 ? 1 : 0; }
+/// The index keys' rows follow the reader (idx_format), not the KV format: packed FP4p where the CC 10.0 score
+/// kernels exist, fp16 below.
+inline uint64_t index_row_bytes(CacheFormat f) { return (uint64_t) idx_row_bytes(idx_format(f)); }
+/// The format tag of saved caches: 0 fp16 rows, 1 packed rows with packed index keys, 2 packed latents with fp16
+/// index keys (a CC < 10.0 build under --kv fp8, whose index keys are idx_row_bytes(idx_format(Fp8))).
+inline int cell_format(CacheFormat f) {
+    if (f != CacheFormat::Fp8) return 0;
+    return idx_format(f) == CacheFormat::Fp8 ? 1 : 2;
+}
 constexpr int kDecodeTokens = 8;                // tokens one decode call scores at once (indexer workspace rows)
 constexpr int64_t kLegacyContext = 8192;        // the maximum of a pack that names no context length
 constexpr int64_t kMinContext = 1024;

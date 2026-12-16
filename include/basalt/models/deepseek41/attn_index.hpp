@@ -44,6 +44,19 @@ constexpr int win_row_bytes(CacheFormat f) { return f == CacheFormat::Fp8 ? kWin
 constexpr int comp_row_bytes(CacheFormat f) { return f == CacheFormat::Fp8 ? kCompRowBytes : kLatent * 2; }
 constexpr int idx_row_bytes(CacheFormat f) { return f == CacheFormat::Fp8 ? kIdxRowBytes : kIdxDim * 2; }
 
+/// The index keys' own row format. The packed FP4p rows are read only by the CC 10.0 tensor-core score kernels
+/// (idx_score_l2_tc_kernel, idx_score_tc_kernel, run_level2_tc), compiled out below CC 10.0; there idx_score_kernel
+/// is the only reader and it takes fp16 rows of kIdxDim values. So below CC 10.0 the keys are fp16 whatever --kv
+/// stores the window and compressed latents as, and the queries are not rounded (they would not match the keys).
+constexpr CacheFormat idx_format(CacheFormat kv) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC >= 100
+    return kv;
+#else
+    (void) kv;
+    return CacheFormat::Fp16;
+#endif
+}
+
 /// Rotary parameters of one layer kind (interleaved pairs over the last kRopeDim dims, YaRN when ext_factor != 0).
 /// Layers with compress ratio 0 use {10000, 1, 0, 0, 0, 0}; the others use the compressed base with the YaRN factor
 /// (1/factor), ext_factor 1, beta 32/1 and the original context. The rotation has no magnitude scaling.

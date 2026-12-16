@@ -45,15 +45,19 @@ int main() {
     constexpr int64_t kNative = 1048576;
     constexpr uint64_t GiB = 1ull << 30;
 
-    // cache sizes: a packed row of 288 + 80 B, 184 B per position at ratio 2, 368 at ratio 1; fp16 rows 1024 + 256 B
+    // cache sizes: packed latents are 288 B a row, index keys 80 B where the packed score reader exists and fp16
+    // (256 B) below CC 10.0; fp16 latents are 1024 B a row. Per position at ratio 2 / ratio 1: fp16 640 / 1280.
     const CacheFormat F8 = CacheFormat::Fp8, F16 = CacheFormat::Fp16;
-    CHECK(latent_row_bytes(F8) == 288 && index_row_bytes(F8) == 80 && latent_row_bytes(F16) == 1024 && index_row_bytes(F16) == 256);
-    CHECK(cache_bytes(1000000, ratios, F8) > 3ull * 184 * 1000000 + 368ull * 1000000 - 16384);
-    CHECK(cache_bytes(1000000, ratios, F8) < 3ull * 184 * 1000000 + 368ull * 1000000 + 16384);
+    const bool packed_idx = idx_format(F8) == F8;
+    const uint64_t irb = packed_idx ? 80 : 256;
+    CHECK(latent_row_bytes(F8) == 288 && latent_row_bytes(F16) == 1024 && index_row_bytes(F16) == 256);
+    CHECK(index_row_bytes(F8) == irb && idx_row_bytes(idx_format(F16)) == 256);
+    CHECK(cache_bytes(1000000, ratios, F8) > 3ull * ((288 + irb) / 2) * 1000000 + (288 + irb) * 1000000 - 16384);
+    CHECK(cache_bytes(1000000, ratios, F8) < 3ull * ((288 + irb) / 2) * 1000000 + (288 + irb) * 1000000 + 16384);
     CHECK(cache_bytes(1000000, ratios, F16) > 3ull * 640 * 1000000 + 1280ull * 1000000 - 16384);
     CHECK(cache_bytes(1000000, ratios, F16) < 3ull * 640 * 1000000 + 1280ull * 1000000 + 16384);
     CHECK(cache_bytes(0, {}, F8) == 0);
-    CHECK(cell_format(F8) == 1 && cell_format(F16) == 0);
+    CHECK(cell_format(F16) == 0 && cell_format(F8) == (packed_idx ? 1 : 2));
     CacheFormat f = F16;
     CHECK(cache_format("fp8", f) && f == F8 && cache_format("fp16", f) && f == F16 && !cache_format("int8", f) &&
           !cache_format("", f));
@@ -132,12 +136,14 @@ int main() {
     // a pack that names no length is capped at the legacy maximum
     p = plan_context_f(kLegacyContext + 1, 0, 20 * GiB, ratios);
     CHECK(!p.error.empty());
-    // more than half of the free memory is refused, a quarter or more warns
-    p = plan_context_f(kNative, kNative, 3 * GiB / 2, ratios);
+    // more than half of the free memory is refused, a quarter or more warns (the full-context need depends on the
+    // build's index-key format)
+    const uint64_t full = context_bytes(kNative, ratios, F8);
+    p = plan_context_f(kNative, kNative, 2 * full - 1, ratios);
     CHECK(!p.error.empty());
-    p = plan_context_f(kNative, kNative, 3 * GiB, ratios);
+    p = plan_context_f(kNative, kNative, 4 * full - 1, ratios);
     CHECK(p.error.empty() && !p.note.empty());
-    p = plan_context_f(kNative, kNative, 4 * GiB, ratios);
+    p = plan_context_f(kNative, kNative, 4 * full, ratios);
     CHECK(p.error.empty() && p.note.empty());
 
     if (g_fail == 0) std::printf("context_policy_test: ok\n");

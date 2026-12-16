@@ -63,13 +63,14 @@ void norm_rope(std::vector<double>& v, const float* w, double eps, double pos, c
 
 // The cache format the tests run on (both, in turn).
 CacheFormat g_fmt = CacheFormat::Fp8;
-bool packed() { return g_fmt == CacheFormat::Fp8; }
+bool packed() { return g_fmt == CacheFormat::Fp8; }   // the latent rows' format
+bool idx_packed() { return idx_format(g_fmt) == CacheFormat::Fp8; }   // the index keys' format
 
 // The values of cache rows `ids` of d values (row r at r * rb): packed as `k`, or fp16.
-std::vector<float> unpack_rows(const std::vector<uint8_t>& b, const std::vector<int>& ids, int d, int rb, Round k) {
+std::vector<float> unpack_rows(const std::vector<uint8_t>& b, const std::vector<int>& ids, int d, int rb, Round k, bool pack) {
     std::vector<float> v;
     for (int r : ids) {
-        if (packed()) {
+        if (pack) {
             const auto x = ref_unpack(&b[(size_t) r * rb], d, k);
             v.insert(v.end(), x.begin(), x.end());
         } else {
@@ -83,9 +84,9 @@ std::vector<float> unpack_rows(const std::vector<uint8_t>& b, const std::vector<
     return v;
 }
 
-// n index-key rows of random values in the cache format.
+// n index-key rows of random values in the keys' format.
 std::vector<uint8_t> key_rows(int n, uint32_t seed) {
-    if (packed()) return packed_rows(n, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, seed);
+    if (idx_packed()) return packed_rows(n, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, seed);
     const auto f = randn((size_t) n * kIdxDim, seed, 1.f);
     std::vector<uint8_t> b(f.size() * 2);
     for (size_t i = 0; i < f.size(); ++i) { const __half h = __float2half(f[i]); std::memcpy(&b[2 * i], &h, 2); }
@@ -93,7 +94,7 @@ std::vector<uint8_t> key_rows(int n, uint32_t seed) {
 }
 int WRB() { return win_row_bytes(g_fmt); }
 int CRB() { return comp_row_bytes(g_fmt); }
-int IRB() { return idx_row_bytes(g_fmt); }
+int IRB() { return idx_row_bytes(idx_format(g_fmt)); }
 
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -137,7 +138,7 @@ void test_kv_window(Verdict& v) {
         }
         auto rounded = ref;
         for (int i = 0; i < N && packed(); ++i) ref_round(&rounded[(size_t) i * kLatent], kLatent, Round::Fp8Pow2);
-        const auto dec = unpack_rows(rg, slots, kLatent, WRB(), Round::Fp8Pow2);
+        const auto dec = unpack_rows(rg, slots, kLatent, WRB(), Round::Fp8Pow2, packed());
         const Err er = compare(dec, rounded);
         const double fl = flips(dec, rounded);
         std::printf("[%s] kv_window comp=%d: rms_rel %.2e max_abs %.2e; ring rows differing from the CPU packing %zu, FP8 roundings "
@@ -231,7 +232,8 @@ void test_frozen(Verdict& v) {
     std::printf("frozen: gemv_bf16 %016llx (want %016llx), compressor rows and keys %016llx (want %016llx)\n",
                 (unsigned long long) hg, (unsigned long long) kGemv, (unsigned long long) hc, (unsigned long long) kComp);
     v.expect(hg == kGemv, "gemv_bf16 bits equal the frozen kernel");
-    v.expect(hc == kComp, "compressor rows and index keys equal the frozen kernels");
+    // the compressor fingerprint is of the build whose Fp8 index keys are packed; below CC 10.0 they are fp16
+    if (idx_format(CacheFormat::Fp8) == CacheFormat::Fp8) v.expect(hc == kComp, "compressor rows and index keys equal the frozen kernels");
 }
 
 void test_compress(Verdict& v) {
@@ -319,23 +321,21 @@ void test_compress(Verdict& v) {
             std::vector<double> ik(kIdxDim);
             for (int o = 0; o < kIdxDim; ++o) { double a = 0; for (int c = 0; c < kLatent; ++c) a += (double) from_bf16(wik[(size_t) o * kLatent + c]) * nrm[c]; ik[o] = a; }
             norm_rope(ik, nk.data(), 1e-20, p + 1 - ratio, freq);
-            if (packed()) {
-                ref_round(pre.data(), pre.size(), Round::Fp4E4m3);
-                ref_round(ik.data(), ik.size(), Round::Fp4Pow2);
-            }
+            if (packed()) ref_round(pre.data(), pre.size(), Round::Fp4E4m3);
+            if (idx_packed()) ref_round(ik.data(), ik.size(), Round::Fp4Pow2);
             row_ids.push_back(p / ratio);
             rows.insert(rows.end(), pre.begin(), pre.end());
             iks.insert(iks.end(), ik.begin(), ik.end());
         }
-        const auto g = unpack_rows(outs[0], row_ids, kLatent, CRB(), Round::Fp4E4m3);
-        const auto gk = unpack_rows(outk[0], row_ids, kIdxDim, IRB(), Round::Fp4Pow2);
+        const auto g = unpack_rows(outs[0], row_ids, kLatent, CRB(), Round::Fp4E4m3, packed());
+        const auto gk = unpack_rows(outk[0], row_ids, kIdxDim, IRB(), Round::Fp4Pow2, idx_packed());
         // the first group of a call sequence that starts mid-group sees a zero partner row in both
         const Err e = compare(g, rows), ek = compare(gk, iks);
         const double fl = flips(g, rows), flk = flips(gk, iks);
         std::printf("compress ratio %d: %zu rows, latent rms_rel %.2e (FP4 roundings on the other side %.4f), index key "
                     "rms_rel %.2e (%.4f)\n", ratio, row_ids.size(), e.rms_rel, fl, ek.rms_rel, flk);
         v.expect(packed() ? e.rms_rel < 3e-2 && fl < 0.01 : e.rms_rel < 2e-3, "compress latents vs (rounded) reference");
-        v.expect(packed() ? ek.rms_rel < 3e-2 && flk < 0.01 : ek.rms_rel < 3e-3, "compress index keys vs (rounded) reference");
+        v.expect(idx_packed() ? ek.rms_rel < 3e-2 && flk < 0.01 : ek.rms_rel < 3e-3, "compress index keys vs (rounded) reference");
     }
 }
 
@@ -353,7 +353,7 @@ Ref ref_scores(const std::vector<float>& qr, const std::vector<float>& x, const 
     r.scores.assign((size_t) T * n_comp, -INFINITY);
     std::vector<int> all(n_comp);
     std::iota(all.begin(), all.end(), 0);
-    const auto ik = unpack_rows(ikb, all, kIdxDim, IRB(), Round::Fp4Pow2);
+    const auto ik = unpack_rows(ikb, all, kIdxDim, IRB(), Round::Fp4Pow2, idx_packed());
     for (int t = 0; t < T; ++t) {
         std::vector<double> iq((size_t) kIdxHeads * kIdxDim), iw(kIdxHeads);
         for (int o = 0; o < kIdxHeads * kIdxDim; ++o) {
@@ -368,7 +368,7 @@ Ref ref_scores(const std::vector<float>& qr, const std::vector<float>& x, const 
                 const double x0 = b[0], x1 = b[1];
                 b[0] = x0 * c - x1 * s; b[1] = x0 * s + x1 * c;
             }
-            if (packed()) ref_round(&iq[(size_t) h * kIdxDim], kIdxDim, Round::Fp4Pow2);
+            if (idx_packed()) ref_round(&iq[(size_t) h * kIdxDim], kIdxDim, Round::Fp4Pow2);
             double a = 0;
             for (int d = 0; d < D; ++d) a += (double) from_bf16(wp[(size_t) h * D + d]) * x[(size_t) t * D + d];
             iw[h] = a / std::sqrt((double) kIdxHeads * kIdxDim);
@@ -447,7 +447,7 @@ void test_indexer(Verdict& v) {
         }
         check(cudaDeviceSynchronize(), "indexer");
         const auto gid = ids.down(), gn = nvld.down(), gid1 = ids1.down(), gn1 = n1.down(), gc = cand.down(), gcn = cn.down(), gc1 = c1.down(), gcn1 = cn1.down();
-        std::printf("[%s] indexer mode %s:\n", packed() ? "fp8" : "fp16", mode == 0 ? "Full" : mode == 1 ? "Level1" : "Level2");
+        std::printf("[%s] indexer mode %s:\n", idx_packed() ? "fp8" : "fp16", mode == 0 ? "Full" : mode == 1 ? "Level1" : "Level2");
         v.expect(gid == gid1 && gn == gn1, "indexer ids independent of T");
         if (mode == 1) {
             for (int t = 0; t < T; ++t) {
@@ -590,9 +590,10 @@ void bench() {
     const int n_comp = 16384;
     const auto freq = make_table(true);
     Dev<uint16_t> wq(rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 41, 0.03f)), wp(rand_bf16((size_t) kIdxHeads * D, 42, 0.03f));
-    Dev<uint8_t> dik(packed_rows(n_comp, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 43));
+    Dev<uint8_t> dik(key_rows(n_comp, 43));
     Dev<float> qr(randn((size_t) kMaxT * 1280, 44, 1.f)), x(randn((size_t) kMaxT * D, 45, 1.f)), dfreq(freq);
     Dev<float> iq_out((size_t) kMaxT * kIdxHeads * kIdxDim);
+    const double kIdxBytes = (double) idx_row_bytes(idx_format(g_fmt));
     for (int T : {1, 2, 4, 6}) {
         char name[64];
         std::snprintf(name, sizeof name, "gemv_bf16 1280->4096 T=%d", T);
@@ -606,8 +607,9 @@ void bench() {
         IndexerArgs a;
         a.mode = IndexMode::Level1; a.ratio = 1; a.n_comp = n_comp; a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p;
         a.comp_ik = dik.p; a.cand_ids = cand.p; a.cand_n = cn.p; a.out_ids = ids.p; a.out_n = nn.p;
+        a.format = g_fmt;
         char name[64];
-        const double ikb = (double) n_comp * kIdxRowBytes * T;
+        const double ikb = (double) n_comp * kIdxBytes * T;
         std::snprintf(name, sizeof name, "indexer Level1 T=%d n=%d", T, n_comp);
         bench_line(name, bench_us([&] { indexer_select(a, qr.p, x.p, pos.p + (4 - T), T, ws.p, nullptr); }, 100), (double) kIdxHeads * kIdxDim * 1280 * 2 + ikb);
         a.mode = IndexMode::Full;
@@ -616,7 +618,7 @@ void bench() {
     }
     {
         const int n_long = 98304;
-        Dev<uint8_t> dik_l(packed_rows(n_long, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 53));
+        Dev<uint8_t> dik_l(key_rows(n_long, 53));
         std::vector<int32_t> posl(kMaxT);
         for (int i = 0; i < kMaxT; ++i) posl[i] = n_long - kMaxT + i;
         Dev<int32_t> dposl(posl);
@@ -625,8 +627,9 @@ void bench() {
             IndexerArgs a;
             a.mode = IndexMode::Level1; a.ratio = 1; a.n_comp = n_long; a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p;
             a.comp_ik = dik_l.p; a.cand_ids = cand.p; a.cand_n = cn.p; a.out_ids = ids.p; a.out_n = nn.p;
+            a.format = g_fmt;
             char name[64];
-            const double ikb = (double) n_long * kIdxRowBytes;
+            const double ikb = (double) n_long * kIdxBytes;
             std::snprintf(name, sizeof name, "indexer Level1 T=%d n=%d", T, n_long);
             bench_line(name, bench_us([&] { indexer_select(a, qr.p, x.p, dposl.p + (kMaxT - T), T, wsl.p, nullptr); }, 50),
                        (double) kIdxHeads * kIdxDim * 1280 * 2 + ikb);
@@ -635,7 +638,7 @@ void bench() {
             bench_line(name, bench_us([&] { indexer_select(a, qr.p, x.p, dposl.p + (kMaxT - T), T, wsl.p, nullptr); }, 50),
                        (double) kIdxHeads * kIdxDim * 1280 * 2 + ikb);
             a.mode = IndexMode::Level2;
-            const double l2b = (double) (kMaxCandBlocks * a.block_size) * kIdxRowBytes;
+            const double l2b = (double) (kMaxCandBlocks * a.block_size) * kIdxBytes;
             std::snprintf(name, sizeof name, "indexer Level2 T=%d n=%d", T, n_long);
             bench_line(name, bench_us([&] { indexer_select(a, qr.p, x.p, dposl.p + (kMaxT - T), T, wsl.p, nullptr); }, 50),
                        (double) kIdxHeads * kIdxDim * 1280 * 2 + l2b);
@@ -648,7 +651,7 @@ void bench() {
         a.mode = IndexMode::Full; a.ratio = 1; a.n_comp = 524288; a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p;
         a.comp_ik = dik.p; a.cand_ids = cand.p; a.cand_n = cn.p; a.out_ids = ids.p; a.out_n = nn.p;
         bench_line("indexer Full T=1 n=16384, buffers for 524288", bench_us([&] { indexer_select(a, qr.p, x.p, pos.p + 3, 1, big.p, nullptr); }, 100),
-                   (double) kIdxHeads * kIdxDim * 1280 * 2 + (double) n_comp * kIdxRowBytes);
+                   (double) kIdxHeads * kIdxDim * 1280 * 2 + (double) n_comp * kIdxBytes);
     }
     Dev<uint16_t> wkv(rand_bf16((size_t) kLatent * D, 46, 0.02f)), wg(rand_bf16((size_t) kLatent * D, 47, 0.02f)), wik(rand_bf16((size_t) kIdxDim * kLatent, 48, 0.05f));
     Dev<float> nw(randn(kLatent, 49, 1.f, 1.f)), nk(randn(kIdxDim, 50, 1.f, 1.f));
