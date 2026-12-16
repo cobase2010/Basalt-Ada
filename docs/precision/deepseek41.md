@@ -40,6 +40,8 @@ of Strata) and keep the codes and scales: 920 bytes per position instead of 3,20
 rounded value exactly, so the caches hold what fp16 copies of the rounded values would, except values below fp16's range.
 Logits equal a build that keeps those rounded values in fp16 caches, bit for bit (greedy, pinned placement, two cards and one,
 200 tokens of prose and of structured output, a 16,384-token prompt). `--kv fp16` keeps the values unrounded.
+Below compute capability 10.0 the packed index-key scorer is not built: the index keys stay fp16 and the queries fp32, so `--kv fp8`
+keeps the packed window and compressed rows and the cache is 1,360 bytes per position.
 
 ## Experts and placement
 
